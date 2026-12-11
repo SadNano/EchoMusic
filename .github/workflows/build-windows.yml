@@ -1,0 +1,209 @@
+name: Build Windows EXE
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build-windows.yml'
+      - 'src/**'
+      - 'native/**'
+      - 'build/**'
+      - 'scripts/**'
+      - 'tests/**'
+      - 'LICENSES/**'
+      - 'LICENSE'
+      - 'THIRD_PARTY_NOTICES.md'
+      - 'CHANGELOG.md'
+      - 'server'
+      - '*.html'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
+      - 'pnpm-workspace.yaml'
+      - '.npmrc'
+      - 'tsconfig*.json'
+      - 'vite.config.mts'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-exe-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Windows x64 installer
+    runs-on: windows-2022
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_TERM_COLOR: always
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      npm_config_registry: https://registry.npmjs.org
+      npm_config_disturl: https://nodejs.org/dist
+      ELECTRON_MIRROR: https://github.com/electron/electron/releases/download/
+      ELECTRON_BUILDER_BINARIES_MIRROR: https://github.com/electron-userland/electron-builder-binaries/releases/download/
+
+    steps:
+      - name: Checkout source and server submodule
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm exec vue-tsc --noEmit
+
+      - name: Test DLNA playback and queue regressions
+        run: >-
+          node --experimental-strip-types --test --test-timeout=60000
+          tests/output-backend-contract.test.mjs
+          tests/output-cast-session.test.mjs
+          tests/output-route-lifecycle.test.mjs
+          tests/output-device-switch-lifecycle.test.mjs
+          tests/output-device-disconnect-pause.test.mjs
+          tests/media-server-range.test.ts
+          tests/playback-queue-decision.test.ts
+          tests/playback-queue-execution.test.ts
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Setup MSVC and Windows SDK
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Configure LLVM for FFmpeg bindings
+        run: |
+          $candidates = @(
+            'C:\Program Files\LLVM\bin',
+            'C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\Llvm\x64\bin'
+          )
+          $clang = $candidates | Where-Object { Test-Path (Join-Path $_ 'libclang.dll') } | Select-Object -First 1
+          if (-not $clang) {
+            choco install llvm --no-progress -y
+            if ($LASTEXITCODE -ne 0) { throw 'LLVM installation failed' }
+            $clang = 'C:\Program Files\LLVM\bin'
+          }
+          if (-not (Test-Path (Join-Path $clang 'libclang.dll'))) { throw 'libclang.dll is missing' }
+          "LIBCLANG_PATH=$clang" >> $env:GITHUB_ENV
+          $clang >> $env:GITHUB_PATH
+
+      - name: Cache Rust builds
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-exe-x64
+          workspaces: |
+            native/echo-audio-player
+            native/echo-audio-capture
+            native/echo-media-controls
+            native/echo-sqlite-store
+            native/echo-opencc
+            native/echo-upnp
+            native/echo-airplay
+            native/echo-platform-adaptor
+
+      - name: Build all native addons
+        run: |
+          $addons = @(
+            'echo-audio-player', 'echo-audio-capture', 'echo-media-controls',
+            'echo-sqlite-store', 'echo-opencc', 'echo-upnp',
+            'echo-airplay', 'echo-platform-adaptor'
+          )
+          foreach ($addon in $addons) {
+            Write-Output "::group::Build $addon"
+            Push-Location "native/$addon"
+            try {
+              npm install --no-audit --no-fund --cache "$env:RUNNER_TEMP/npm-cache-$addon"
+              if ($LASTEXITCODE -ne 0) { throw "Dependency installation failed: $addon" }
+              npm run build
+              if ($LASTEXITCODE -ne 0) { throw "Native build failed: $addon" }
+              $binary = Get-Item "$addon.node" -ErrorAction Stop
+              if ($binary.Length -eq 0) { throw "Native addon is empty: $addon" }
+            } finally {
+              Pop-Location
+              Write-Output '::endgroup::'
+            }
+          }
+
+      - name: Install flat server runtime dependencies
+        run: |
+          # Replace pnpm workspace links with dependencies that extraResources can copy.
+          $serverRoot = (Resolve-Path 'server').Path
+          $dependencies = Join-Path $serverRoot 'node_modules'
+          if (-not $dependencies.StartsWith("$env:GITHUB_WORKSPACE\", [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'Server dependency path is outside the checkout'
+          }
+          if (Test-Path -LiteralPath $dependencies) { Remove-Item -LiteralPath $dependencies -Recurse -Force }
+          Push-Location $serverRoot
+          try {
+            npm install --omit=dev --no-audit --no-fund --legacy-peer-deps
+            if ($LASTEXITCODE -ne 0) { throw 'Server dependency installation failed' }
+            Get-ChildItem module -Recurse -Filter '*.test.js' | Remove-Item -Force
+          } finally {
+            Pop-Location
+          }
+
+      - name: Build desktop bundles
+        run: pnpm exec vite build
+
+      - name: Package Windows x64 EXE
+        run: pnpm exec electron-builder --win nsis --x64 --publish never
+
+      - name: Verify installer and packaged addons
+        run: |
+          $addons = @(
+            'echo-audio-player', 'echo-audio-capture', 'echo-media-controls',
+            'echo-sqlite-store', 'echo-opencc', 'echo-upnp',
+            'echo-airplay', 'echo-platform-adaptor'
+          )
+          $required = @('release/win-unpacked/EchoMusic.exe')
+          $required += $addons | ForEach-Object { "release/win-unpacked/resources/native/$_.node" }
+          foreach ($path in $required) {
+            $file = Get-Item -LiteralPath $path -ErrorAction Stop
+            if ($file.Length -eq 0) { throw "Packaged file is empty: $path" }
+          }
+          $installers = @(Get-ChildItem release -Filter 'EchoMusic-*-Windows-Setup-x64.exe')
+          if ($installers.Count -ne 1 -or $installers[0].Length -eq 0) { throw 'Expected one non-empty x64 installer' }
+          $installer = $installers[0]
+          $hash = (Get-FileHash -LiteralPath $installer.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $($installer.Name)" | Set-Content 'release/SHA256SUMS.txt' -Encoding utf8NoBOM
+          @(
+            "Installer: $($installer.Name)",
+            "Commit: $env:GITHUB_SHA",
+            "SHA256: $hash",
+            'Download the Windows x64 artifact below. This build is unsigned.'
+          ) >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Upload Windows installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: EchoMusic-Windows-x64-${{ github.run_number }}
+          path: |
+            release/EchoMusic-*-Windows-Setup-x64.exe
+            release/EchoMusic-*-Windows-Setup-x64.exe.blockmap
+            release/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0

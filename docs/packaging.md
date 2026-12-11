@@ -39,6 +39,18 @@ copying workspace symlinks through `extraResources` can create broken links.
 Bundled third-party code still has license obligations when its package is a
 development dependency. Keep `LICENSES` and `THIRD_PARTY_NOTICES.md` in the package.
 
+## Windows EXE CI artifact
+
+`.github/workflows/build-windows.yml` 构建 Windows x64 NSIS 安装包。推送到 `main`
+的源码或构建配置变更会自动触发，也可以在 GitHub Actions 中选择 **Build Windows EXE**
+并点击 **Run workflow** 手动构建指定分支。
+
+流程使用 Node.js 24、pnpm 9、Rust、MSVC/Windows SDK 和 LLVM，先执行类型检查及
+DLNA/播放队列回归测试，再从源码编译全部 8 个 Native addon，安装 server 运行依赖并打包。
+成功后在该次运行底部的 **Artifacts** 下载 `EchoMusic-Windows-x64-<运行编号>`，
+解压即可获得 `EchoMusic-<版本号>-Windows-Setup-x64.exe`、blockmap 和 `SHA256SUMS.txt`。
+产物保留 30 天；该流程不发布 Release，安装包不签名，不需要配置发布或签名 secrets。
+
 ## Native CI artifact
 
 `.github/workflows/build-native.yml` 提供只编译 Native addon 的手动 GitHub Actions 流程。运行 **Build Native Addons** 时可以选择任意一个或多个目标：macOS arm64/x64、Linux arm64/x64、Windows arm64/x64。选中的目标在独立矩阵任务中并行执行，未选中的目标不会构建。
