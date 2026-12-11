@@ -15,6 +15,7 @@ import {
 import { consumePlayedQueuedNextTrack } from '../../../shared/playbackQueueExecution';
 import type { PluginAudioSourceTransformStage } from '@/plugins/audioSource';
 import { isPlayableSong } from '@/utils/song';
+import { HISTORY_SOURCE_BIT, resolveHistorySourceBit } from '@/utils/historySource';
 import type { PlayerState } from './state';
 import { normalizePlayerErrorPayload, type PlayerEngine } from '@/utils/player';
 import type { usePlaylistStore } from '../playlist';
@@ -217,7 +218,9 @@ export const createPlaybackManager = (
     state.currentPlaylist = list;
     if (!state.historyLocalRecorded) {
       state.historyLocalRecorded = true;
-      void useHistoryStore().recordPlay(candidate.track);
+      void useHistoryStore().recordPlay(candidate.track, {
+        source: HISTORY_SOURCE_BIT.personalFm,
+      });
     }
     void playlistStore.replenishPersonalFmBuffer();
     return true;
@@ -602,7 +605,9 @@ export const createPlaybackManager = (
         if (!(await recoverFailedFmCommit(requestSeq))) return true;
         if (!state.historyLocalRecorded) {
           state.historyLocalRecorded = true;
-          void useHistoryStore().recordPlay(toRawSong(track));
+          void useHistoryStore().recordPlay(toRawSong(track), {
+            source: resolveCurrentHistorySourceBit(),
+          });
         }
         state.duration = engine.duration;
         const meta = buildMediaMeta(track);
@@ -712,6 +717,13 @@ export const createPlaybackManager = (
       sourceQueue,
       list: sourceQueue ? sourceQueue.songs : (state.currentPlaylist ?? []),
     };
+  };
+
+  /** 当前播放所属队列对应的官方私 FM 来源位（写入本地播放历史，后续上传 client_playlist.s）。 */
+  const resolveCurrentHistorySourceBit = () => {
+    const queueId = state.currentSourceQueueId ?? playlistStore.activeQueue?.id ?? null;
+    const queue = queueId ? playlistStore.getQueueById(queueId) : undefined;
+    return resolveHistorySourceBit(queue?.type, queueId);
   };
 
   const getGaplessPrepareKey = (decision: PlaybackNextDecision) =>
@@ -1177,7 +1189,7 @@ export const createPlaybackManager = (
     }
     engine.updateMediaPlaybackState(buildMediaState(state));
     state.historyLocalRecorded = true;
-    void useHistoryStore().recordPlay(snapshot);
+    void useHistoryStore().recordPlay(snapshot, { source: resolveCurrentHistorySourceBit() });
     void resolver.fetchClimaxMarks(targetTrack);
     void completeEmbeddedMetadata();
     const notice = formatTrackTransitionNotice(transition, state.currentTime);
@@ -1481,7 +1493,7 @@ export const createPlaybackManager = (
       if (requestSeq !== state.playbackRequestSeq) return;
       if (state.historyLocalRecorded) return;
       state.historyLocalRecorded = true;
-      void useHistoryStore().recordPlay(song);
+      void useHistoryStore().recordPlay(song, { source: resolveCurrentHistorySourceBit() });
     };
     const sourceList = playlist
       ? toRawSongList(playlist)
@@ -1508,6 +1520,11 @@ export const createPlaybackManager = (
       playlistStore.activeQueueId ??
       null;
     state.currentSourceQueueId = sourceQueueId;
+    // 真正起播也算一次队列使用（对齐上游 markActiveUsed）：使用记录按账号隔离，
+    // 避免“最近常听”把上个账号打开的队列算到当前账号头上。起播路径不会整份持久化
+    // 队列元数据，这里补一次 meta 写，把账号使用序号落库。
+    const usageQueue = playlistStore.recordPlaybackQueueUsage(sourceQueueId);
+    if (usageQueue) playlistStore.persistQueueMetaToStorage(usageQueue);
     if (!options?.preResolved) clearGaplessPreparedSource();
 
     if (!isPlayableSong(track)) {
@@ -1808,6 +1825,14 @@ export const createPlaybackManager = (
       return;
     }
 
+    // 直播流暂停恢复 = 重新加入直播：直播源的分片窗口已随时间前移，旧连接内容过期，
+    // 重走解析加载拿到新鲜 URL（对齐 next 版"恢复即重新加入"语义）。
+    if (state.isLiveStream) {
+      const { sourceQueueId, list } = getPlaybackSourceContext();
+      await playTrack(state.currentTrackId, list, { sourceQueueId });
+      return;
+    }
+
     state.isResuming = true;
     setPlaybackIntentPlayback(state, true);
     settingStore.syncPreventSleep(true);
@@ -1846,6 +1871,8 @@ export const createPlaybackManager = (
 
   const seek = (time: number): Promise<void> => {
     if (!Number.isFinite(time)) return Promise.resolve();
+    // 直播流时间轴不可 seek，直接忽略（引擎层同样有门禁）
+    if (state.isLiveStream) return Promise.resolve();
     fmAdvanceId++;
     const effectiveDuration = engine.duration > 0 ? engine.duration : state.duration;
     const targetTime = Math.max(0, Math.min(effectiveDuration, time));

@@ -192,6 +192,11 @@ function setup({
     getQueueById: (id) => (id === queue.id ? queue : null),
     replenishDiscoverQueue: async () => (replenish ? replenish(queue) : 0),
   };
+  // 起播时会按账号记录队列使用；测试只关心播放决策，最小实现即可
+  if (typeof playlist.recordPlaybackQueueUsage !== 'function')
+    playlist.recordPlaybackQueueUsage = () => null;
+  if (typeof playlist.persistQueueMetaToStorage !== 'function')
+    playlist.persistQueueMetaToStorage = noop;
   const module = { exports: {} };
   const dependencies = {
     '@/utils/logger': {
@@ -204,6 +209,10 @@ function setup({
     '../../../shared/trackTransition': transitions,
     '@/utils/song': { isPlayableSong: playable },
     '@/utils/player': { normalizePlayerErrorPayload: (error) => error },
+    '@/utils/historySource': {
+      HISTORY_SOURCE_BIT: { personalFm: 128 },
+      resolveHistorySourceBit: () => 0,
+    },
     '../playlist': constants,
     '../playlist/helpers': {
       toRawSong: (song) => ({ ...song }),
