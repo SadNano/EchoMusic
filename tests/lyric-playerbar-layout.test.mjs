@@ -101,6 +101,20 @@ function fixture(t, hasBarrage = true, surface = 'lyric') {
     },
     '@/composables/usePlaybackProgressStatus': { usePlaybackProgressStatus: () => ({}) },
     '@/utils/kugouVerification': { kugouVerificationState: verification },
+    // 桌面层是两个独立按钮：桌面歌词与动态歌词壁纸各读各的状态。
+    '@/composables/useOverlayToggles': {
+      useOverlayToggles: () => ({
+        wallpaperEnabled: vue.ref(false),
+        taskbarEnabled: vue.ref(false),
+        desktopLyricEnabled: vue.ref(false),
+        desktopLyricHint: vue.ref('开启桌面歌词'),
+        wallpaperHint: vue.ref('开启动态歌词壁纸'),
+        supported: true,
+        toggleTaskbar: () => {},
+        toggleWallpaper: () => {},
+        toggleDesktopLyric: () => {},
+      }),
+    },
   }).default;
   const view = scope.run(() => component.setup({}, { emit() {}, expose() {} }));
   view.actionCapacity.value = { left: 20, center: 20, right: 20 };

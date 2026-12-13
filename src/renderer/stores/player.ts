@@ -10,6 +10,7 @@ import { resolveAccountId } from '@/utils/userSession';
 import { normalizePlayerErrorPayload, PlayerEngine, type PlayerEngineEvents } from '@/utils/player';
 import type { Song } from '@/models/song';
 import type { PlayerErrorPayload } from '../../shared/playerError';
+import type { NowPlayingPlaybackPayload } from '../../shared/nowPlaying';
 import {
   createPlaybackClock,
   matchesPendingSeekTarget,
@@ -26,6 +27,23 @@ import { dspProviderRestorePatch } from '../../shared/dspProviderSettings';
 import { PLAYER_SESSION_KEYS } from '../../shared/playerSession';
 
 import { createPlayerState } from './player/state';
+import type { ResumeScopeKind, ResumeScopeMeta } from './player/resume';
+import {
+  activeResumeClaim,
+  clearQueueResumeOwnership,
+  dedupeAlbumAudiobookScopes,
+  forgetResumeScope,
+  pruneEmptyScopes,
+  pruneResumeAgainstHistory,
+  registerResumeScope,
+  rememberResumePosition,
+  resolveResumeEntry,
+  resumeClaimFromQueues,
+  swapResumeVaultOwner,
+  resumeOwnership,
+  resumeRecordForScope,
+  resolveResumePosition,
+} from './player/resume';
 import { capturePlayerSession, restorePlayerSession } from './player/session';
 import { createSleepTimer } from './player/sleepTimer';
 import { createPlaybackManager } from './player/playback';
@@ -85,6 +103,8 @@ export const usePlayerStore = defineStore(
   () => {
     const engine = new PlayerEngine();
     const state = reactive(createPlayerState());
+    // 只打开过、从没播放过的空桶不要留在续播卡里
+    pruneEmptyScopes(state);
     const playlistStore = usePlaylistStore();
     const settingStore = useSettingStore();
     const lyricStore = useLyricStore();
@@ -275,6 +295,8 @@ export const usePlayerStore = defineStore(
         // 本地历史按账号隔离：先把切换前已累计的时长结算给旧账号，
         // 之后的时长继续按新账号累计，避免跨账号串号。
         localListenHistory.flush();
+        // 续播桶同样按账号隔离：当前这份归档给旧账号，换上新账号的（或空桶起步）。
+        swapResumeVaultForAccount(resolveAccountId(userStore));
         resetPluginFavoriteExtensions();
       },
     );
@@ -875,6 +897,20 @@ export const usePlayerStore = defineStore(
     );
     onScopeDispose(() => clearInterval(sleepTimerInterval));
 
+    // 续播位置的定时保存每秒一次，必须有人收：它的回收注册写在 setup 阶段，因为 init()
+    // 会跨多个 await，等落回里面时 Vue 已经没有活动 effect scope，那时调 onScopeDispose
+    // 只会打一条 warn、什么都不注册，定时器与 watch 都收不回来（node --test 里表现为
+    // 文件级 60s 超时）。setup 阶段注册的回收归 pinia 的 store scope 所有，store.$dispose()
+    // 与组件卸载都会执行到。
+    let resumeSaveTimer: ReturnType<typeof setInterval> | null = null;
+    let resumeSaveWatchStop: (() => void) | null = null;
+    onScopeDispose(() => {
+      if (resumeSaveTimer) clearInterval(resumeSaveTimer);
+      resumeSaveTimer = null;
+      resumeSaveWatchStop?.();
+      resumeSaveWatchStop = null;
+    });
+
     const toggleLyricView = (open?: boolean) => {
       state.isLyricViewOpen = open ?? !state.isLyricViewOpen;
     };
@@ -882,6 +918,40 @@ export const usePlayerStore = defineStore(
     // 切歌重入保护：防止极短音频 / 临近结尾 seek / 异常重复 EOF 等场景下
     // handlePlaybackEnded 在上一次切歌尚未完成时被再次触发，导致连续多次切换。
     let handlingPlaybackEnd = false;
+    // 记录线归属由起播时的认领决定（详情页点播 vs 其它入口），这里不再按队列前缀猜。
+    const currentResumeEntry = () =>
+      resolveResumeEntry(state, {
+        playMode: state.playMode,
+        albumId: state.currentTrackSnapshot?.albumId ?? null,
+        ...resumeOwnership(
+          state.currentTrackSnapshot ?? null,
+          state.currentSourceQueueId ?? playlistStore.activeQueueId,
+        ),
+        // 这次起播没带认领时用队列上的归属兜底：重启恢复出来的队列不会走起播那条路
+        claim: activeResumeClaim(
+          state,
+          resumeClaimFromQueues(
+            playlistStore.playbackQueues,
+            state.currentSourceQueueId ?? playlistStore.activeQueueId,
+          ),
+        ),
+      });
+    // 续播桶按账号换装：归档前把播放中的进度结算一笔进旧账号的桶，
+    // 对齐 localListenHistory.flush 的时序，别把最后一段丢给下一个账号。
+    const swapResumeVaultForAccount = (account: string) => {
+      swapResumeVaultOwner(state, account, () => {
+        const trackId = String(state.currentTrackId ?? '');
+        if (!trackId || !(state.duration > 0)) return;
+        rememberResumePosition(
+          state,
+          trackId,
+          state.currentTime,
+          state.duration,
+          currentResumeEntry(),
+          { title: state.currentTrackSnapshot?.title ?? state.currentTrackSnapshot?.name },
+        );
+      });
+    };
     const handlePlaybackEnded = async () => {
       if (handlingPlaybackEnd) return;
       handlingPlaybackEnd = true;
@@ -1214,6 +1284,27 @@ export const usePlayerStore = defineStore(
       state.nativeTrackSeq = null;
       state.supersededNativeTrackSeq = null;
       state.duration = targetTrack.duration || 0;
+      state.currentTime = resolveResumePosition(
+        state,
+        targetTrackId,
+        Number(targetTrack.duration) || 0,
+        resolveResumeEntry(state, {
+          playMode: state.playMode,
+          albumId: targetTrack.albumId ?? null,
+          ...resumeOwnership(
+            targetTrack,
+            state.currentSourceQueueId ?? playlistStore.activeQueueId,
+          ),
+          claim: activeResumeClaim(
+            state,
+            resumeClaimFromQueues(
+              playlistStore.playbackQueues,
+              state.currentSourceQueueId ?? playlistStore.activeQueueId,
+            ),
+          ),
+        }),
+      );
+      state.currentTimeUpdatedAt = Date.now();
       state.lastError = null;
       clearPlaybackNotice();
 
@@ -1228,7 +1319,39 @@ export const usePlayerStore = defineStore(
     };
 
     const init = async () => {
+      // 启动对齐续播桶归属：持久化里 live 字段属于上次关闭时的账号，
+      // 与本次登录账号不同就换装（调用点已保证 sqlitePersist 水合完成）。
+      swapResumeVaultForAccount(resolveAccountId(userStore));
       const initialRequestSeq = state.playbackRequestSeq;
+      // 长内容续播：播放中每秒记录一次进度，暂停时补记一次。
+      // 这里只负责创建；回收由 setup 阶段注册的 onScopeDispose 负责（见 resumeSaveTimer 声明处）。
+      if (!resumeSaveTimer) {
+        resumeSaveTimer = setInterval(() => {
+          if (!getPlaybackIsPlaying(state)) return;
+          const trackId = String(state.currentTrackId ?? '');
+          if (!trackId || !(state.duration > 0)) return;
+          const entry = currentResumeEntry();
+          rememberResumePosition(state, trackId, state.currentTime, state.duration, entry, {
+            title: state.currentTrackSnapshot?.title ?? state.currentTrackSnapshot?.name,
+          });
+        }, 1000);
+      }
+      if (!resumeSaveWatchStop) {
+        resumeSaveWatchStop = watch(
+          () => getPlaybackIsPlaying(state),
+          (playing) => {
+            if (playing) return;
+            const trackId = String(state.currentTrackId ?? '');
+            if (!trackId || !(state.duration > 0)) return;
+            const entry = currentResumeEntry();
+            rememberResumePosition(state, trackId, state.currentTime, state.duration, entry, {
+              title: state.currentTrackSnapshot?.title ?? state.currentTrackSnapshot?.name,
+            });
+          },
+        );
+      }
+      // 只打开过、从没播放过的空桶不要留在续播卡里
+      pruneEmptyScopes(state);
       let recoveredLiveSession = false;
       state.audioEffect = normalizeEffect(state.audioEffect);
       // 提前注册 MediaSession handlers，避免启动时丢失系统媒体控制事件
@@ -1733,6 +1856,39 @@ export const usePlayerStore = defineStore(
       }
     };
 
+    // 只读镜像窗口用：把主窗口广播的播放快照写回本地状态，不触发任何播放动作
+    const applyNowPlayingMirror = (playback: NowPlayingPlaybackPayload | null) => {
+      if (!playback) {
+        state.currentTrackId = null;
+        state.currentTrackSnapshot = null;
+        state.duration = 0;
+        setEnginePlaybackStatus(state, 'idle', null);
+        return;
+      }
+      state.currentTrackId = playback.trackId || null;
+      // 镜像窗口没有音源：这里只留渲染要用的元信息，audioUrl 为空表示不可播。
+      state.currentTrackSnapshot = {
+        id: playback.trackId,
+        name: playback.title,
+        title: playback.title,
+        artist: playback.artist,
+        albumName: playback.album ?? '',
+        coverUrl: playback.coverUrl ?? '',
+        duration: playback.duration,
+        // 快照里的 trackId 就是主窗口的曲目标识，历史/收藏也按它认同一首；
+        // 歌词标识走 hash，与主窗口派生方式一致（nowPlaying/sync 用 track.hash 作为 lyricHash）。
+        mixSongId: playback.trackId,
+        hash: playback.lyricHash ?? '',
+        audioUrl: '',
+      };
+      state.currentTime = playback.currentTime;
+      state.currentTimeUpdatedAt = playback.updatedAt || Date.now();
+      state.duration = playback.duration;
+      state.playbackRate = playback.playbackRate || 1;
+      state.seekTimestamp = playback.seekTimestamp ?? 0;
+      setEnginePlaybackStatus(state, playback.isPlaying ? 'playing' : 'paused', playback.trackId);
+    };
+
     // Explicitly return state and actions to help TypeScript
     return {
       ...toRefs(state),
@@ -1802,6 +1958,31 @@ export const usePlayerStore = defineStore(
       setAutoNextSuppressed,
       onPlayerEvent: playerEvents.on,
       getPlayerEventPayload,
+      registerResumeScope: (kind: ResumeScopeKind, id: string, meta?: ResumeScopeMeta) =>
+        registerResumeScope(state, kind, id, meta),
+      forgetResumeScope: (kind: ResumeScopeKind, id: string) => {
+        forgetResumeScope(state, kind, id);
+        // 队列上记着同一桶的归属时一并摘掉并落库：否则同一队列的下一首起播会经
+        // queueResumeClaim 把刚删掉的桶原地重建，用户的删除只对当前一首生效。
+        clearQueueResumeOwnership(playlistStore.playbackQueues, kind, id, (queue) =>
+          playlistStore.persistQueueMetaToStorage(queue),
+        );
+      },
+      // 传给外部（PlaybackPlayerLike）时参数放宽成可选，内部再收敛成桶键
+      resumeRecordForScope: (scope: {
+        kind?: string;
+        id?: string | number | null;
+        trackId?: string | number | null;
+      }) =>
+        resumeRecordForScope(state, {
+          kind: (scope.kind ?? 'audiobook') as ResumeScopeKind,
+          id: String(scope.id ?? ''),
+          trackId: String(scope.trackId ?? ''),
+        }),
+      pruneResumeAgainstHistory: (trackIds: string[]) =>
+        pruneResumeAgainstHistory(state, new Set(trackIds)),
+      dedupeAlbumAudiobookScopes: () => dedupeAlbumAudiobookScopes(state),
+      applyNowPlayingMirror,
     };
   },
   {
@@ -1812,6 +1993,10 @@ export const usePlayerStore = defineStore(
         'playMode',
         'currentTrackId',
         'playbackRate',
+        'resumePositions',
+        'resumeScopes',
+        'resumeVault',
+        'resumeVaultOwner',
         'audioEffect',
         'equalizerGains',
       ],

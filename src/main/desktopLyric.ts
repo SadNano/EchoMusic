@@ -820,8 +820,12 @@ export const registerDesktopLyricHandlers = () => {
 
   ipcRegistry.registerListener(
     'desktop-lyric:sync-snapshot',
-    (_event, payload: DesktopLyricSnapshotPatch) => {
+    (event, payload: DesktopLyricSnapshotPatch) => {
       if (!payload) return;
+      // 歌词只能由主窗口发布：壁纸/桌面歌词窗口的 store 是镜像来的空壳，
+      // 放它们回推会把空歌词覆盖到正在显示的内容上。
+      const mainWin = getMainWindow();
+      if (!mainWin || mainWin.isDestroyed() || event.sender.id !== mainWin.webContents.id) return;
       let shouldRefreshMenus = false;
       let desktopPatch: DesktopLyricSnapshotPatch = {};
       if (

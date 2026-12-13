@@ -160,6 +160,18 @@ export const useSettingStore = defineStore('setting', {
     hideMenuBarInBackground: false,
     playbackQueueMode: 'context' as 'context' | 'single',
     autoPlayOnLaunch: false,
+    /** 有声详情页「定位上次播放」后是否自动续播（高亮结束再起播）。 */
+    resumeAutoPlayOnLocate: false,
+    /** 续播卡总开关：关掉后提示卡、详情页卡、搜索页卡叠都不再出现 */
+    resumeHintEnabled: true,
+    /** 播放时自动弹出的续播提示卡 */
+    resumeHintPopupEnabled: true,
+    /** 详情页常驻的续播卡 */
+    resumeHintPageEnabled: true,
+    /** 搜索页的续播卡叠 */
+    resumeHintDeckEnabled: true,
+    /** 续播卡贴多久自己收走（秒） */
+    resumeHintVisibleSecs: 10,
     volumeFade: true,
     volumeFadeTime: 1000,
     /** 歌曲过渡设置：无缝 / 淡入淡出 / 智能混音基础 / 智能混音进阶 / 关闭。 */
@@ -292,6 +304,8 @@ export const useSettingStore = defineStore('setting', {
     proxyRules: DEFAULT_NETWORK_SETTINGS.proxyRules,
     proxyUsername: DEFAULT_NETWORK_SETTINGS.proxyUsername,
     proxyBypassRules: DEFAULT_NETWORK_SETTINGS.proxyBypassRules,
+    dohProvider: DEFAULT_NETWORK_SETTINGS.dohProvider,
+    dohCustomUrl: DEFAULT_NETWORK_SETTINGS.dohCustomUrl,
     userAgent: DEFAULT_NETWORK_SETTINGS.userAgent,
     kugouUserAgent: DEFAULT_NETWORK_SETTINGS.kugouUserAgent,
     playerUserAgent: DEFAULT_NETWORK_SETTINGS.playerUserAgent,
@@ -620,6 +634,8 @@ export const useSettingStore = defineStore('setting', {
         proxyRules: this.proxyRules,
         proxyUsername: this.proxyUsername,
         proxyBypassRules: this.proxyBypassRules,
+        dohProvider: this.dohProvider,
+        dohCustomUrl: this.dohCustomUrl,
         userAgent: this.userAgent,
         kugouUserAgent: this.kugouUserAgent,
         playerUserAgent: this.playerUserAgent,
@@ -633,6 +649,8 @@ export const useSettingStore = defineStore('setting', {
       this.proxyRules = settings.proxyRules;
       this.proxyUsername = settings.proxyUsername;
       this.proxyBypassRules = settings.proxyBypassRules;
+      this.dohProvider = settings.dohProvider;
+      this.dohCustomUrl = settings.dohCustomUrl;
       this.userAgent = settings.userAgent;
       this.kugouUserAgent = settings.kugouUserAgent;
       this.playerUserAgent = settings.playerUserAgent;

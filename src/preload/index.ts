@@ -2,12 +2,19 @@ import { contextBridge, ipcRenderer, webFrame, webUtils } from 'electron';
 import { pluginResourcesNative, managePluginGrants } from './pluginResources';
 import log from 'electron-log/renderer';
 import type { ApiServerStatus } from '../shared/apiServer';
-import type { AppInfoResult, UpdateDownloadResult, UpdateState } from '../shared/app';
+import type {
+  AppInfoResult,
+  StartupNetworkStatus,
+  UpdateDownloadResult,
+  UpdateState,
+} from '../shared/app';
 import type { PlayMode } from '../shared/playback';
 import type { PlayerRuntimeSession, PlayerSessionRestore } from '../shared/playerSession';
 import type { TrackTransitionPlaybackInfo } from '../shared/trackTransition';
 import type { MediaCapabilitiesInfo } from '../shared/mediaCapabilities';
 import type { TaskbarLyricSettings, TaskbarLyricState } from '../shared/taskbar';
+import type { WallpaperSettings, WallpaperState } from '../shared/wallpaper';
+import type { BootInfo } from '../shared/system';
 import type { SleepTimerAction, SleepTimerActionResult } from '../shared/sleepTimer';
 import type {
   PluginGlobalShortcutRegistrationPayload,
@@ -133,6 +140,7 @@ import type {
   PluginSetSafeModeResult,
   PluginSqliteCloseResult,
   PluginSqliteDeleteResult,
+  PluginSqliteChangedEvent,
   PluginSqliteExecResult,
   PluginSqliteListResult,
   PluginSqliteOpenOptions,
@@ -384,10 +392,17 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.on('app:open-settings', listener);
       return () => ipcRenderer.removeListener('app:open-settings', listener);
     },
+    getStartupNetworkStatus: () =>
+      ipcRenderer.invoke('app:get-startup-network-status') as Promise<StartupNetworkStatus>,
+  },
+  system: {
+    getBootInfo: () => ipcRenderer.invoke('system:get-boot-info') as Promise<BootInfo>,
   },
   share: {
     copy: (text: string) => ipcRenderer.invoke('share:copy', text) as Promise<boolean>,
     readClipboard: () => ipcRenderer.invoke('share:read-clipboard') as Promise<string>,
+    copyImageToClipboard: (dataUrl: string) =>
+      ipcRenderer.invoke('share:copy-image-to-clipboard', dataUrl) as Promise<boolean>,
     captureRectToClipboard: (rect: ShareCaptureRect) =>
       invokeWithPlainPayload<boolean>('share:capture-rect-to-clipboard', rect),
     onOpen: (func: (target: ShareTarget) => void) => {
@@ -721,13 +736,30 @@ contextBridge.exposeInMainWorld('electron', {
       return () => ipcRenderer.removeListener('now-playing:command', listener);
     },
   },
+  wallpaper: {
+    getState: () => invokeWithPlainPayload<WallpaperState>('wallpaper:get-state'),
+    setEnabled: (enabled: boolean) =>
+      invokeWithPlainPayload<WallpaperState>('wallpaper:set-enabled', enabled),
+    setSettings: (settings: Partial<WallpaperSettings>) =>
+      invokeWithPlainPayload<WallpaperState>('wallpaper:set-settings', settings),
+    reportPluginFrameSupport: (supported: boolean) =>
+      invokeWithPlainPayload<null>('wallpaper:plugin-frame-support', supported),
+    onStateChange: (callback: (state: WallpaperState) => void) => {
+      const listener = (_event: Electron.IpcRendererEvent, state: WallpaperState) =>
+        callback(state);
+      ipcRenderer.on('wallpaper:state', listener);
+      return () => ipcRenderer.removeListener('wallpaper:state', listener);
+    },
+  },
   taskbarLyric: {
     getState: () => invokeWithPlainPayload<TaskbarLyricState>('taskbar-player:get-state'),
     setEnabled: (enabled: boolean) =>
       invokeWithPlainPayload<TaskbarLyricState>('taskbar-player:set-enabled', enabled),
     setSettings: (settings: Partial<TaskbarLyricSettings>) =>
       invokeWithPlainPayload<TaskbarLyricState>('taskbar-player:set-settings', settings),
-    setContentWidth: (width: number) => ipcRenderer.send('taskbar-player:content-width', width),
+    setContentWidth: (width: number, align?: 'start' | 'center', left?: number) =>
+      ipcRenderer.send('taskbar-player:content-width', { width, align, left }),
+    setBlank: (blank: boolean) => ipcRenderer.send('taskbar-player:content-blank', blank),
     showMain: () => ipcRenderer.send('taskbar-player:show-main'),
     onStateChange: (callback: (state: TaskbarLyricState) => void) => {
       const listener = (_event: Electron.IpcRendererEvent, state: TaskbarLyricState) =>
@@ -1704,6 +1736,18 @@ contextBridge.exposeInMainWorld('electron', {
           pluginId,
           name,
         ) as Promise<PluginSqliteDeleteResult>,
+      // 监听任意窗口里本插件数据库的写入：插件可据此在自己的多个窗口之间同步状态。
+      onChanged: (listener: (event: PluginSqliteChangedEvent) => void) => {
+        const wrapped = (_event: Electron.IpcRendererEvent, payload: PluginSqliteChangedEvent) => {
+          if (!payload || typeof payload !== 'object') return;
+          listener({
+            pluginId: String(payload.pluginId || ''),
+            databaseId: String(payload.databaseId || ''),
+          });
+        };
+        ipcRenderer.on('plugins:sqlite:changed', wrapped);
+        return () => ipcRenderer.removeListener('plugins:sqlite:changed', wrapped);
+      },
     },
     storage: {
       get: <T = unknown>(pluginId: string, key: string) =>
