@@ -1341,10 +1341,21 @@ export class OutputHost {
     return id;
   }
 
-  load(url: string, requestId?: number, trackId?: number | null) {
+  load(url: string, requestId?: number, trackId?: number | null, startPosition?: number) {
     if (this.shuttingDown || !this.ownsTransport) return Promise.resolve(null);
     if (requestId != null && requestId !== this.commands.current) return Promise.resolve(null);
-    return this.commands.run((generation) => this.loadBody(url, generation, requestId, trackId));
+    return this.commands.run(async (generation) => {
+      const loaded = await this.loadBody(url, generation, requestId, trackId);
+      if (!loaded || this.shuttingDown || generation !== this.commands.current) return null;
+      if (
+        typeof startPosition === 'number' &&
+        Number.isFinite(startPosition) &&
+        startPosition > 0
+      ) {
+        await this.seekBody(startPosition, generation);
+      }
+      return this.shuttingDown || generation !== this.commands.current ? null : loaded;
+    });
   }
 
   async switchSource(

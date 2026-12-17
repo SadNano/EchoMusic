@@ -84,6 +84,7 @@ jobs:
           tests/media-server-range.test.ts
           tests/playback-queue-decision.test.ts
           tests/playback-queue-execution.test.ts
+          tests/player-session-restore.test.mjs
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable

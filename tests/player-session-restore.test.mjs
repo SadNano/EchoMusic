@@ -151,7 +151,7 @@ test('stale or unbound metadata cannot replace the live session', () => {
   assert.equal(fresh.currentTrackId, null);
 });
 
-function ipcFixture() {
+function ipcFixture(output = null) {
   const { session, transport } = fixture();
   const handlers = new Map();
   const calls = [];
@@ -170,7 +170,7 @@ function ipcFixture() {
     './registry': { ipcRegistry: { registerHandler: (key, fn) => handlers.set(key, fn) } },
     electron: { app: { getPath: () => '/tmp' }, dialog: {} },
     '../player': { restartPlayer: async () => ref.current },
-    '../outputs/outputHost': { getOutputHost: () => null },
+    '../outputs/outputHost': { getOutputHost: () => output },
     '../player/audioEffectCommand': {},
     '../player/dspProviderRegistry': { DspProviderRegistry: class {} },
     '../player/session': host,
@@ -181,6 +181,31 @@ function ipcFixture() {
   const invoke = (channel, ...args) => handlers.get(channel)({}, ...args);
   return { session, transport, calls, ref, invoke };
 }
+
+test('IPC preserves initial resume positions for ordinary and MKV DLNA sources', async () => {
+  const remoteLoads = [];
+  const loaded = { seq: 7, duration: 120 };
+  const output = {
+    ownsTransport: true,
+    load: async (...args) => {
+      remoteLoads.push(args);
+      return loaded;
+    },
+  };
+  const { ref, invoke } = ipcFixture(output);
+  ref.current.loadFile = ref.current.loadMkvTrack = () => {
+    throw new Error('A DLNA source must not load in the local player');
+  };
+  assert.equal(await invoke('player:load', 'https://cdn.example/song.mp3', 11, 72.5), loaded);
+  assert.equal(
+    await invoke('player:load-mkv-track', 'https://cdn.example/song.mkv', 3, 12, 42),
+    loaded,
+  );
+  assert.deepEqual(remoteLoads, [
+    ['https://cdn.example/song.mp3', 11, undefined, 72.5],
+    ['https://cdn.example/song.mkv', 12, 3, 42],
+  ]);
+});
 
 test('IPC recovers live playback without loading or restarting audio and discards old prepared transitions', async () => {
   const { session, transport, calls, invoke } = ipcFixture();

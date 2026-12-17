@@ -285,6 +285,206 @@ test('DLNA direct delivery keeps the original URL and rejects an unsupported typ
   }
 });
 
+test('DLNA regular and MKV-track loads resume only after the new URI is ready', async () => {
+  for (const trackId of [undefined, 2]) {
+    const box = harness();
+    const uriStarted = Promise.withResolvers();
+    const uriReply = Promise.withResolvers();
+    const resumeUrl = `https://cdn.example/resume.${trackId == null ? 'mp3' : 'mkv'}`;
+    const seekUris = [];
+    let receiverUri = '';
+    let loading;
+    const native = box.host['deps'].native;
+    const action = native.action.bind(native);
+    native.action = async (...args) => {
+      const [, , name, params] = args;
+      const result = await action(...args);
+      if (name === 'GetProtocolInfo') return { Sink: 'http-get:*:*:*' };
+      if (name === 'SetAVTransportURI') {
+        if (params.CurrentURI === resumeUrl) {
+          uriStarted.resolve();
+          await uriReply.promise;
+        }
+        receiverUri = params.CurrentURI;
+      }
+      if (name === 'Seek') seekUris.push(receiverUri);
+      return result;
+    };
+    try {
+      await box.host.connect('uuid:renderer-1');
+      await box.host.load('https://cdn.example/previous.mp3', box.host.beginSourceChange());
+      loading = box.host.load(resumeUrl, box.host.beginSourceChange(), trackId, 65);
+      await uriStarted.promise;
+      assert.deepEqual(seekUris, []);
+      assert.equal((await box.host.getState()).path, 'https://cdn.example/previous.mp3');
+
+      uriReply.resolve();
+      const loaded = await loading;
+      assert.ok(loaded?.seq > 0);
+      const seek = box.calls.filter(({ name }) => name === 'Seek');
+      assert.equal(seek.length, 1);
+      assert.deepEqual(seek[0].args, {
+        InstanceID: '0',
+        Unit: 'REL_TIME',
+        Target: '00:01:05',
+      });
+      assert.deepEqual(seekUris, [resumeUrl]);
+      const state = await box.host.getState();
+      assert.equal(state.path, resumeUrl);
+      assert.equal(state.timePos, 65);
+      assert.equal(state.trackSeq, loaded.seq);
+      assert.equal(state.playing, false);
+      assert.deepEqual(
+        box.player.filter(([event]) => event === 'seeked'),
+        [['seeked', 65]],
+      );
+      if (trackId != null) {
+        const uri = box.calls.filter(({ name }) => name === 'SetAVTransportURI').at(-1);
+        assert.match(uri.args.CurrentURIMetaData, /track-2/);
+      }
+    } finally {
+      uriReply.resolve();
+      await loading?.catch(() => {});
+      await box.media.stop();
+    }
+  }
+});
+
+test('DLNA loads with absent or invalid initial positions do not seek', async () => {
+  const box = harness();
+  try {
+    await box.host.connect('uuid:renderer-1');
+    const positions = [undefined, 0, -12, NaN, Infinity, -Infinity];
+    for (const [index, position] of positions.entries()) {
+      const url = `https://cdn.example/position-${index}.mp3`;
+      const loaded = await box.host.load(url, box.host.beginSourceChange(), undefined, position);
+      assert.ok(loaded?.seq > 0);
+      const state = await box.host.getState();
+      assert.equal(state.path, url);
+      assert.equal(state.timePos, 0);
+    }
+    assert.equal(box.calls.filter(({ name }) => name === 'Seek').length, 0);
+    assert.equal(box.player.filter(([event]) => event === 'seeked').length, 0);
+  } finally {
+    await box.media.stop();
+  }
+});
+
+test('a resumed DLNA load superseded during URI setup cannot seek the replacement track', async () => {
+  const box = harness();
+  const uriStarted = Promise.withResolvers();
+  const uriReply = Promise.withResolvers();
+  const previousUrl = 'https://cdn.example/previous.mp3';
+  const oldUrl = 'https://cdn.example/old.mp3';
+  const nextUrl = 'https://cdn.example/next.mp3';
+  const seekUris = [];
+  let receiverUri = '';
+  let loading;
+  let replacement;
+  const native = box.host['deps'].native;
+  const action = native.action.bind(native);
+  native.action = async (...args) => {
+    const [, , name, params] = args;
+    const result = await action(...args);
+    if (name === 'SetAVTransportURI') {
+      receiverUri = params.CurrentURI;
+      if (receiverUri === oldUrl) {
+        uriStarted.resolve();
+        await uriReply.promise;
+      }
+    }
+    if (name === 'Seek') seekUris.push([receiverUri, params.Target]);
+    return result;
+  };
+  try {
+    await box.host.connect('uuid:renderer-1');
+    await box.host.load(previousUrl, box.host.beginSourceChange());
+    loading = box.host.load(oldUrl, box.host.beginSourceChange(), undefined, 70);
+    await uriStarted.promise;
+    replacement = box.host.load(nextUrl, box.host.beginSourceChange(), undefined, 11);
+    uriReply.resolve();
+    assert.equal(await loading, null);
+    const loaded = await replacement;
+    assert.ok(loaded?.seq > 0);
+    assert.deepEqual(seekUris, [[nextUrl, '00:00:11']]);
+    await box.host.play();
+    const state = await box.host.getState();
+    assert.equal(state.path, nextUrl);
+    assert.equal(state.timePos, 11);
+    assert.equal(state.trackSeq, loaded.seq);
+    assert.equal(state.playing, true);
+    assert.deepEqual(
+      box.player.filter(([event]) => event === 'seeked'),
+      [['seeked', 11]],
+    );
+  } finally {
+    uriReply.resolve();
+    await loading?.catch(() => {});
+    await replacement?.catch(() => {});
+    await box.media.stop();
+  }
+});
+
+test('a resumed DLNA load superseded during Seek cannot publish its old position', async () => {
+  const box = harness();
+  const seekStarted = Promise.withResolvers();
+  const seekReply = Promise.withResolvers();
+  const oldUrl = 'https://cdn.example/old.mp3';
+  const nextUrl = 'https://cdn.example/next.mp3';
+  const seekUris = [];
+  let receiverUri = '';
+  let loading;
+  let replacement;
+  const native = box.host['deps'].native;
+  const action = native.action.bind(native);
+  native.action = async (...args) => {
+    const [, , name, params] = args;
+    const result = await action(...args);
+    if (name === 'SetAVTransportURI') receiverUri = params.CurrentURI;
+    if (name === 'Seek') {
+      seekUris.push([receiverUri, params.Target]);
+      if (receiverUri === oldUrl) {
+        seekStarted.resolve();
+        await seekReply.promise;
+      }
+    }
+    return result;
+  };
+  try {
+    await box.host.connect('uuid:renderer-1');
+    loading = box.host.load(oldUrl, box.host.beginSourceChange(), undefined, 70);
+    await Promise.race([
+      seekStarted.promise,
+      loading.then(() => assert.fail('The resumed load completed without waiting for Seek')),
+    ]);
+    assert.equal((await box.host.getState()).timePos, 0);
+    replacement = box.host.load(nextUrl, box.host.beginSourceChange(), undefined, 11);
+    seekReply.resolve();
+    assert.equal(await loading, null);
+    const loaded = await replacement;
+    assert.ok(loaded?.seq > 0);
+    assert.deepEqual(seekUris, [
+      [oldUrl, '00:01:10'],
+      [nextUrl, '00:00:11'],
+    ]);
+    assert.deepEqual(
+      box.player.filter(([event]) => event === 'seeked'),
+      [['seeked', 11]],
+    );
+    await box.host.play();
+    const state = await box.host.getState();
+    assert.equal(state.path, nextUrl);
+    assert.equal(state.timePos, 11);
+    assert.equal(state.trackSeq, loaded.seq);
+    assert.equal(state.playing, true);
+  } finally {
+    seekReply.resolve();
+    await loading?.catch(() => {});
+    await replacement?.catch(() => {});
+    await box.media.stop();
+  }
+});
+
 test('DLNA connect hands off the current local track', async () => {
   const { host, calls, local, player, transport, media } = harness({
     localPath: 'https://cdn.example/song.mp3',
